@@ -26,6 +26,10 @@ class ExpiredToken(CheckinError):
 class StateWriteError(CheckinError):
     pass
 
+class SoftLimit(CheckinError):
+    """Transient server-side throttling (e.g. 9074 too many participants); safe to retry later."""
+    pass
+
 def claims(token):
     try:
         raw = token.split(".")[1]
@@ -178,6 +182,9 @@ def request_checkin(account, action):
         if str(code) in ("1001", "1002") and action == "status":
             raise ExpiredToken("AT 已失效")
         if str(code) in ("9074", "9095"):
+            message = result.get("message") or result.get("msg") or "服务端限制"
+            if action == "claim":
+                raise SoftLimit("活动限流 (%s)：%s" % (code, str(message)[:80]))
             raise CheckinError("服务端限制 (" + str(code) + ")，停止本次请求")
         raise CheckinError("服务端拒绝签到，检查授权及账号状态")
     data = result.get("data") or result.get("Result") or result
@@ -211,7 +218,17 @@ def checkin(account, accounts):
         raise CheckinError("服务端未开放签到")
     if status.get("did_checked_in") is True:
         raise CheckinError("设备今日已有签到记录")
-    request_checkin(account, "claim")
+    attempts = 3
+    for attempt in range(attempts):
+        try:
+            request_checkin(account, "claim")
+            break
+        except SoftLimit as limit:
+            if attempt == attempts - 1:
+                raise CheckinError("%s（已重试 %d 次，稍后再试）" % (limit, attempts)) from None
+            wait = 30 * (attempt + 1)
+            print("活动限流，%d 秒后重试（第 %d/%d 次）" % (wait, attempt + 1, attempts))
+            time.sleep(wait)
     if checked(request_checkin(account, "status")) is not True:
         raise CheckinError("未能确认签到成功")
     return "签到成功"

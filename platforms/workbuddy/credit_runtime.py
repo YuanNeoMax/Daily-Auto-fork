@@ -134,7 +134,20 @@ def sign_in(session):
     return reward(result, "credit")
 
 
+def has_active_buddy(session):
+    """Travel needs an active Buddy. Accounts without one get HTTP 403
+    "no active buddy" from /travel/depart while /travel/status still says idle."""
+    result = api(session, "/v2/activity/growth/buddy/visible")
+    visible = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if result.get("code") not in (0, 200, None):
+        # Visibility endpoint failed: fall through and let travel/status decide.
+        return None
+    return visible.get("has_buddy") is not False and visible.get("buddy_visible") is not False
+
+
 def travel(session):
+    if has_active_buddy(session) is False:
+        return {"status": "skipped", "credits": "0", "reason": "no active buddy"}
     status = data(api(session, "/v2/activity/growth/buddy/travel/status"))
     if status.get("state") == "arrived":
         return reward(api(session, "/v2/activity/growth/buddy/travel/claim", {}), "reward_credit")
@@ -142,9 +155,16 @@ def travel(session):
         return {"status": "waiting", "credits": "0"}
     if status.get("state") != "idle":
         return {"status": "skipped", "credits": "0"}
+    if status.get("buddy_id") in (0, None):
+        # Idle with buddy_id 0 means no active Buddy is assigned to travel.
+        return {"status": "skipped", "credits": "0", "reason": "no active buddy"}
     locations = data(api(session, "/v2/activity/growth/buddy/travel/config")).get("locations") or []
     if locations and isinstance(locations[0], dict) and locations[0].get("id"):
-        data(api(session, "/v2/activity/growth/buddy/travel/depart", {"location_id": locations[0]["id"]}))
+        result = api(session, "/v2/activity/growth/buddy/travel/depart", {"location_id": locations[0]["id"]})
+        if result.get("code") in (400, 403, 409) and "buddy" in str(result.get("msg", "")).lower():
+            # Buddy disappeared between status and depart (or visibility was stale).
+            return {"status": "skipped", "credits": "0", "reason": "no active buddy"}
+        data(result)
         return {"status": "departed", "credits": "0"}
     return {"status": "skipped", "credits": "0"}
 

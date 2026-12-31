@@ -771,7 +771,11 @@ process.stdin.on('end', () => {
 - Windows：`%USERPROFILE%\.workbuddy-ai\auth\workbuddy-desktop-ai.info`
 - macOS：`~/.workbuddy-ai/auth/workbuddy-desktop-ai.info`
 
-命令只读取本机认证文件，借用国际版客户端运行时解密 `accessToken` / `refreshToken`，不修改客户端登录状态。首次配置输出一行 `账号标识:AT:RT`（账号标识取 AT 中的 `preferred_username`，退回 `sub`），完整复制填入第 3 步的 `WORKBUDDY_AI_REFRESH_TOKEN`。
+命令只读取本机认证文件，借用国际版客户端运行时解密 `accessToken` / `refreshToken`，不修改客户端登录状态。账号标识取 AT 中的 `preferred_username`，退回 `sub`。获取成功不代表凭证已经通过服务端验证。
+
+### 首次配置：获取 `账号标识:AT:RT`
+
+仅在首次配置 GitHub Secret 时使用：按系统选择下方一段命令，复制输出的完整一行 `账号标识:AT:RT`，填入第 3 步的 `WORKBUDDY_AI_REFRESH_TOKEN`（不要省略账号标识或分隔符）。
 
 <details>
 <summary><strong>🍎 macOS 获取命令（首次配置）</strong></summary>
@@ -1088,6 +1092,17 @@ process.stdin.on('end', () => {
 ```
 
 </details>
+
+单账号 JSON 格式示例（首次运行后的账号文件结构；不是 Secret 输入格式）：
+
+```json
+{
+  "你的账号标识": {
+    "refresh_token": "你的 RT",
+    "access_token": "你的 AT"
+  }
+}
+```
 
 ### 后续配置：添加多个账号或更新 Token
 

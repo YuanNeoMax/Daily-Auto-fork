@@ -771,7 +771,11 @@ process.stdin.on('end', () => {
 - Windows：`%USERPROFILE%\.workbuddy-ai\auth\workbuddy-desktop-ai.info`
 - macOS：`~/.workbuddy-ai/auth/workbuddy-desktop-ai.info`
 
-命令只读取本机认证文件，借用国际版客户端运行时解密 `accessToken` / `refreshToken`，不修改客户端登录状态。首次配置输出一行 `账号标识:AT:RT`（账号标识取 AT 中的 `preferred_username`，退回 `sub`），完整复制填入第 3 步的 `WORKBUDDY_AI_REFRESH_TOKEN`。
+命令只读取本机认证文件，借用国际版客户端运行时解密 `accessToken` / `refreshToken`，不修改客户端登录状态。账号标识取 AT 中的 `preferred_username`，退回 `sub`。获取成功不代表凭证已经通过服务端验证。
+
+### 首次配置：获取 `账号标识:AT:RT`
+
+仅在首次配置 GitHub Secret 时使用：按系统选择下方一段命令，复制输出的完整一行 `账号标识:AT:RT`，填入第 3 步的 `WORKBUDDY_AI_REFRESH_TOKEN`（不要省略账号标识或分隔符）。
 
 <details>
 <summary><strong>🍎 macOS 获取命令（首次配置）</strong></summary>
@@ -1089,7 +1093,376 @@ process.stdin.on('end', () => {
 
 </details>
 
-**后续维护：** 首次运行后，后续添加多个账号或更新 Token，只需编辑自己私有仓库根目录的 `wb_ai_refresh_tokens.json`，按账号标识合并新的 `refresh_token` / `access_token`，不必重新配置 Secret。
+单账号 JSON 格式示例（首次运行后的账号文件结构；不是 Secret 输入格式）：
+
+```json
+{
+  "你的账号标识": {
+    "refresh_token": "你的 RT",
+    "access_token": "你的 AT"
+  }
+}
+```
+
+### 后续配置：添加多个账号或更新 Token
+
+首次运行后，后续添加多个账号或更新 Token，只需编辑自己私有仓库根目录的 `wb_ai_refresh_tokens.json`，不必重新配置 Secret。
+
+1. 在本机登录需要添加或更新的 WorkBuddy AI 账号。
+2. 按系统运行下方维护命令，复制输出的 JSON。
+3. 暂停工作流，将新账号按账号标识合并到 `wb_ai_refresh_tokens.json`；更新已有账号时只替换对应记录，保留其他账号。保存后恢复运行。
+
+账号标识取 AT 中的 `preferred_username`，退回 `sub`，与首次配置命令一致。不要将维护用的 JSON 填入首次配置的 Secret。
+
+<details>
+<summary><strong>🍎 macOS 获取命令（后续维护，生成 JSON）</strong></summary>
+
+打开终端，完整复制运行。
+
+```bash
+python3 - <<'PY'
+import base64
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+def fail(msg):
+    sys.exit("提取失败：" + msg)
+
+paths = [
+    Path.home() / ".workbuddy-ai/auth/workbuddy-desktop-ai.info",
+    Path.home() / "Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info",
+]
+path = next((p for p in paths if p.is_file()), None)
+if path is None:
+    fail("找不到认证文件，请先登录 WorkBuddy AI。")
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception:
+    fail("无法读取认证文件，请先登录 WorkBuddy AI。")
+auth = data.get("auth") or {}
+values = {}
+for field in ("accessToken", "refreshToken"):
+    top = data.get(field)
+    values[field] = top if isinstance(top, str) and top else auth.get(field)
+    if values[field] is None:
+        fail("认证文件缺少 " + field)
+
+js = r"""
+const crypto = require('crypto');
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', s => input += s);
+process.stdin.on('end', () => {
+  let key;
+  try {
+    function decrypt(v) {
+      if (typeof v === 'string') return v;
+      if (!v || v.$wbEncrypted !== 1) throw Error('UNSUPPORTED_FORMAT');
+      const e = JSON.parse(Buffer.from(v.envelope,'base64').toString('utf8'));
+      if (e.suite !== 1) throw Error('UNSUPPORTED_SUITE');
+      if (!key) {
+        const p = JSON.parse(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet());
+        if (p.version !== 1 || typeof p.atRestSecretKey !== 'string')
+          throw Error('RUNTIME_UNAVAILABLE');
+        key = crypto.createHash('sha256').update(p.atRestSecretKey,'utf8').digest();
+      }
+      if (crypto.createHash('sha256').update(key).digest('hex').slice(0,16) !== e.keyId)
+        throw Error('KEY_MISMATCH');
+      function lp(s) {
+        const b = Buffer.from(s,'utf8'), n = Buffer.alloc(4);
+        n.writeUInt32BE(b.length);
+        return Buffer.concat([n,b]);
+      }
+      const aad = Buffer.concat([
+        Buffer.from('WB-AAD\0','ascii'), Buffer.from([1]),
+        lp('WBEV1'), lp('sym-v1'), Buffer.from([0,0,0,1]),
+        lp(e.keyId), Buffer.from([2,0,0])
+      ]);
+      const c = crypto.createDecipheriv('aes-256-gcm',key,Buffer.from(e.nonce,'base64'),{authTagLength:16});
+      c.setAAD(aad);
+      c.setAuthTag(Buffer.from(e.authTag,'base64'));
+      const plain = Buffer.concat([c.update(Buffer.from(e.ciphertext,'base64')),c.final()]);
+      try { return plain.toString('utf8'); }
+      finally { plain.fill(0); }
+    }
+    const result = {};
+    for (const [k,v] of Object.entries(JSON.parse(input))) result[k] = decrypt(v);
+    process.stdout.write(JSON.stringify({ok:true,result}));
+  } catch (e) {
+    const allowed = ['UNSUPPORTED_FORMAT','UNSUPPORTED_SUITE','RUNTIME_UNAVAILABLE','KEY_MISMATCH'];
+    process.stdout.write(JSON.stringify({
+      ok:false,error:allowed.includes(e.message) ? e.message : 'DECRYPT_FAILED'
+    }));
+  } finally {
+    if (key) key.fill(0);
+  }
+});
+"""
+
+if any(not isinstance(v, str) for v in values.values()):
+    executables = []
+    override = os.environ.get("WORKBUDDY_AI_EXE")
+    if override:
+        executables.append(Path(override).expanduser())
+    else:
+        for root in (Path("/Applications"), Path.home() / "Applications"):
+            for bundle in root.glob("*.app"):
+                if "workbuddy" not in bundle.name.lower():
+                    continue
+                try:
+                    with (bundle / "Contents/Info.plist").open("rb") as f:
+                        name = plistlib.load(f)["CFBundleExecutable"]
+                    if Path(name).name == name:
+                        executables.append(bundle / "Contents/MacOS" / name)
+                except Exception:
+                    pass
+    executables = [p for p in executables if p.is_file()]
+    if not executables:
+        fail("未找到 WorkBuddy AI 客户端。")
+    env = os.environ.copy()
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    errors = []
+    for exe in executables:
+        try:
+            proc = subprocess.run(
+                [str(exe), "-e", js], input=json.dumps(values),
+                text=True, capture_output=True, env=env, timeout=20
+            )
+            result = json.loads(proc.stdout)
+            if result.get("ok"):
+                values = result["result"]
+                break
+            errors.append(result.get("error", "UNKNOWN"))
+        except subprocess.TimeoutExpired:
+            errors.append("TIMEOUT")
+        except Exception:
+            errors.append("RUNTIME_UNAVAILABLE")
+    else:
+        fail("解密未成功：" + ", ".join(errors))
+
+def normalize(v):
+    if not isinstance(v, str):
+        return ""
+    v = v.strip()
+    for _ in range(2):
+        try:
+            decoded = json.loads(v)
+        except (ValueError, TypeError):
+            break
+        if not isinstance(decoded, str):
+            break
+        v = decoded.strip()
+    return v
+
+at = normalize(values["accessToken"])
+rt = normalize(values["refreshToken"])
+for name, value in (("AT", at), ("RT", rt)):
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value):
+        fail(name + " 为空或格式异常，未输出凭据。")
+
+part = at.split(".")[1]
+part += "=" * (-len(part) % 4)
+claims = json.loads(base64.urlsafe_b64decode(part))
+label = str(claims.get("preferred_username") or claims.get("sub") or "")
+if not label:
+    fail("无法从 AT 解析账号标识。")
+
+result = {
+    label: {
+        "refresh_token": rt,
+        "access_token": at
+    }
+}
+print(json.dumps(result, ensure_ascii=False, indent=2))
+PY
+```
+
+</details>
+
+<details>
+<summary><strong>🪟 Windows 获取命令（后续维护，生成 JSON）</strong></summary>
+
+打开 PowerShell，完整复制运行。
+
+```powershell
+$ErrorActionPreference = "Stop"
+try {
+    # 1. 定位国际版 Electron 主程序 WorkBuddyAI-app.exe（不是外层启动器 WorkBuddyAI.exe）
+    $exe = $null
+    if ($env:WORKBUDDY_AI_EXE -and (Test-Path -LiteralPath $env:WORKBUDDY_AI_EXE -PathType Leaf)) {
+        $exe = $env:WORKBUDDY_AI_EXE
+    }
+    if (-not $exe) {
+        $roots = @()
+        foreach ($hive in @(
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+            "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+            "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        )) {
+            foreach ($app in (Get-ItemProperty $hive -ErrorAction SilentlyContinue)) {
+                if ($app.DisplayName -notlike "*WorkBuddy*") { continue }
+                if ($app.DisplayIcon) {
+                    $icon = ([string]$app.DisplayIcon -replace ',\s*-?\d+\s*$', '').Trim().Trim('"')
+                    if ($icon) { $roots += (Split-Path -Parent $icon) }
+                }
+                if ($app.InstallLocation) { $roots += $app.InstallLocation }
+            }
+        }
+        $roots += @(
+            "$env:LOCALAPPDATA\Programs\WorkBuddyAI"
+            "$env:LOCALAPPDATA\WorkBuddyAI"
+            "$env:ProgramFiles\WorkBuddyAI"
+            "${env:ProgramFiles(x86)}\WorkBuddyAI"
+        )
+        foreach ($root in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+            $vdir = Join-Path $root "versions"
+            if (-not (Test-Path -LiteralPath $vdir)) { continue }
+            $cand = Get-ChildItem -LiteralPath $vdir -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notlike ".*" } |
+                Sort-Object { try { [version]$_.Name } catch { [version]'0.0.0' } } -Descending |
+                ForEach-Object { Join-Path $_.FullName "WorkBuddyAI-app.exe" } |
+                Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                Select-Object -First 1
+            if ($cand) { $exe = $cand; break }
+        }
+    }
+    if (-not $exe) { throw '找不到 WorkBuddyAI-app.exe，请先登录并运行 WorkBuddy AI，或设置 $env:WORKBUDDY_AI_EXE' }
+
+    # 2. 读取认证文件
+    $info = Join-Path $env:USERPROFILE ".workbuddy-ai\auth\workbuddy-desktop-ai.info"
+    if (-not (Test-Path -LiteralPath $info)) { throw "找不到认证文件，请先登录 WorkBuddy AI" }
+    $raw = Get-Content -LiteralPath $info -Raw -Encoding UTF8
+
+    # 3. 借用客户端运行时解出 at/rt（与国内版相同的加密格式）
+    $js = @'
+const crypto = require('crypto');
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', s => input += s);
+process.stdin.on('end', () => {
+  let key;
+  function lp(s) { const b = Buffer.from(s, 'utf8'), n = Buffer.alloc(4); n.writeUInt32BE(b.length); return Buffer.concat([n, b]); }
+  function dec(v) {
+    if (typeof v === 'string') return v;
+    if (!v || v.$wbEncrypted !== 1) throw Error('UNSUPPORTED_FORMAT');
+    const e = JSON.parse(Buffer.from(v.envelope, 'base64').toString('utf8'));
+    if (e.suite !== 1) throw Error('UNSUPPORTED_SUITE');
+    if (!key) {
+      const p = JSON.parse(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet());
+      if (p.version !== 1 || typeof p.atRestSecretKey !== 'string') throw Error('RUNTIME_UNAVAILABLE');
+      key = crypto.createHash('sha256').update(p.atRestSecretKey, 'utf8').digest();
+    }
+    if (crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) !== e.keyId) throw Error('KEY_MISMATCH');
+    const aad = Buffer.concat([
+      Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]),
+      lp('WBEV1'), lp('sym-v1'), Buffer.from([0, 0, 0, 1]),
+      lp(e.keyId), Buffer.from([2, 0, 0])
+    ]);
+    const c = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(e.nonce, 'base64'), { authTagLength: 16 });
+    c.setAAD(aad);
+    c.setAuthTag(Buffer.from(e.authTag, 'base64'));
+    const pl = Buffer.concat([c.update(Buffer.from(e.ciphertext, 'base64')), c.final()]);
+    try { return pl.toString('utf8'); } finally { pl.fill(0); }
+  }
+  try {
+    const d = JSON.parse(input);
+    const pick = n => { let v = d[n]; if (v == null && d.auth) v = d.auth[n]; return v; };
+    process.stdout.write(JSON.stringify({ ok: true, at: dec(pick('accessToken')), rt: dec(pick('refreshToken')) }));
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ ok: false, error: e.message }));
+  } finally { if (key) key.fill(0); }
+});
+'@
+
+    $jsFile = [IO.Path]::Combine([IO.Path]::GetTempPath(), "wb_ai_dec_" + [guid]::NewGuid().ToString("N") + ".js")
+    [IO.File]::WriteAllText($jsFile, $js, (New-Object Text.UTF8Encoding($false)))
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $psi.Arguments = '"' + $jsFile + '"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $env:ELECTRON_RUN_AS_NODE = "1"
+        try {
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $proc.StandardInput.Write($raw)
+            $proc.StandardInput.Close()
+            if (-not $proc.WaitForExit(20000)) { $proc.Kill(); throw "解密超时" }
+            $reply = $outTask.GetAwaiter().GetResult() | ConvertFrom-Json
+        } finally {
+            Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+        }
+    } finally {
+        Remove-Item -LiteralPath $jsFile -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $reply.ok) { throw "解密失败：" + $reply.error }
+
+    # 4. 清洗并校验，账号标识取 AT 中的 preferred_username（退回 sub）
+    $vals = @{}
+    foreach ($pair in @(@('access_token', $reply.at), @('refresh_token', $reply.rt))) {
+        $name = $pair[0]; $v = ([string]$pair[1]).Trim()
+        for ($i = 0; $i -lt 2; $i++) {
+            try { $d = ConvertFrom-Json -InputObject $v -ErrorAction Stop; if ($d -isnot [string]) { break }; $v = $d.Trim() } catch { break }
+        }
+        if (-not $v -or $v -cnotmatch '^[A-Za-z0-9._~+/-]+=*$') { throw "$name 为空或格式异常" }
+        $vals[$name] = $v
+    }
+    $part = $vals["access_token"].Split(".")[1].Replace("-", "+").Replace("_", "/")
+    $part += "=" * ((4 - $part.Length % 4) % 4)
+    $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($part)) | ConvertFrom-Json
+    $label = if ($claims.preferred_username) { [string]$claims.preferred_username } else { [string]$claims.sub }
+    if (-not $label) { throw "无法从 AT 解析账号标识" }
+
+    # 5. 按账号标识归档输出 JSON（refresh_token 在前，access_token 在后）
+    $node = [ordered]@{
+        refresh_token = $vals['refresh_token']
+        access_token  = $vals['access_token']
+    }
+    $accounts = [ordered]@{}
+    $accounts[$label] = $node
+    $json = $accounts | ConvertTo-Json -Depth 4
+    Write-Output $json
+    try {
+        Set-Clipboard -Value $json -ErrorAction Stop
+        Write-Host '已复制 JSON 到剪贴板' -ForegroundColor Green
+    } catch {
+        Write-Host '自动复制失败，请手动复制上面的输出' -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host ('提取失败：' + $_.Exception.Message) -ForegroundColor Red
+}
+```
+
+</details>
+
+多账号 JSON 格式示例：
+
+```json
+{
+  "账号标识1": {
+    "refresh_token": "账号1的RT",
+    "access_token": "账号1的AT"
+  },
+  "账号标识2": {
+    "refresh_token": "账号2的RT",
+    "access_token": "账号2的AT"
+  }
+}
+```
+
+每个账号标识对应一个账号，账号之间使用英文逗号分隔。仅为示例，请勿公开实际凭证。
+
+> 获取失败时，先确认客户端已登录；如遇解密或运行时错误，检查版本兼容性。
+
 
 </details>
 

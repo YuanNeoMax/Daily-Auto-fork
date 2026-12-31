@@ -43,24 +43,35 @@ class TransientError(CheckinError, _RetryableError):
 
 # Retry/backoff policy for transient failures. All knobs are environment-tunable
 # so the schedule can be widened without touching code.
-MAX_CLAIM_ATTEMPTS = max(1, int(os.environ.get("TRAE_MAX_ATTEMPTS", "6") or 6))
-BASE_WAIT_SECONDS = max(1, int(os.environ.get("TRAE_RETRY_BASE_SEC", "45") or 45))
-MAX_WAIT_SECONDS = max(BASE_WAIT_SECONDS, int(os.environ.get("TRAE_RETRY_MAX_WAIT_SEC", "480") or 480))
-JITTER_RATIO = min(0.5, max(0.0, float(os.environ.get("TRAE_RETRY_JITTER", "0.25") or 0.25)))
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+MAX_CLAIM_ATTEMPTS = max(1, _env_int("TRAE_MAX_ATTEMPTS", 6))
+BASE_WAIT_SECONDS = max(1, _env_int("TRAE_RETRY_BASE_SEC", 45))
+MAX_WAIT_SECONDS = max(BASE_WAIT_SECONDS, _env_int("TRAE_RETRY_MAX_WAIT_SEC", 480))
+JITTER_RATIO = min(0.5, max(0.0, _env_float("TRAE_RETRY_JITTER", 0.25)))
 # Total wall-clock wait budget shared by ALL accounts (startup jitter, account
-# stagger and retry backoff all consume it). The default 780s fits the current
-# 15-minute job timeout with headroom for setup, requests and summary output;
-# export TRAE_RETRY_BUDGET_SEC=1200 once timeout-minutes is raised to 30.
-TOTAL_WAIT_BUDGET_SECONDS = max(0, int(os.environ.get("TRAE_RETRY_BUDGET_SEC", "780") or 780))
+# stagger and retry backoff all consume it). Default 780s fits the job timeout
+# with headroom; workflows with timeout-minutes: 30 can export TRAE_RETRY_BUDGET_SEC=1200.
+TOTAL_WAIT_BUDGET_SECONDS = max(0, _env_int("TRAE_RETRY_BUDGET_SEC", 780))
 SAFETY_MARGIN_SECONDS = 15
-ACCOUNT_STAGGER_MIN_SECONDS = max(0, int(os.environ.get("TRAE_ACCOUNT_STAGGER_MIN_SEC", "15") or 15))
-ACCOUNT_STAGGER_MAX_SECONDS = max(ACCOUNT_STAGGER_MIN_SECONDS, int(os.environ.get("TRAE_ACCOUNT_STAGGER_MAX_SEC", "90") or 90))
-# Optional startup jitter (seconds); default 0 keeps upstream behavior unchanged.
-# Export TRAE_RUN_JITTER_SEC>0 to spread runner starts away from top-of-hour bursts.
-RUN_JITTER_MAX_SECONDS = max(0, int(os.environ.get("TRAE_RUN_JITTER_SEC", "0") or 0))
-REFRESH_ATTEMPTS = max(1, int(os.environ.get("TRAE_REFRESH_ATTEMPTS", "3") or 3))
-CONFIRM_ATTEMPTS = max(1, int(os.environ.get("TRAE_CONFIRM_ATTEMPTS", "3") or 3))
-CONFIRM_DELAY_SECONDS = max(0, int(os.environ.get("TRAE_CONFIRM_DELAY_SEC", "3") or 3))
+# Inter-account stagger and startup jitter are opt-in (default 0 keeps upstream
+# start behavior unchanged); any seconds slept are still counted against the budget.
+ACCOUNT_STAGGER_MIN_SECONDS = max(0, _env_int("TRAE_ACCOUNT_STAGGER_MIN_SEC", 0))
+ACCOUNT_STAGGER_MAX_SECONDS = max(ACCOUNT_STAGGER_MIN_SECONDS, _env_int("TRAE_ACCOUNT_STAGGER_MAX_SEC", 0))
+RUN_JITTER_MAX_SECONDS = max(0, _env_int("TRAE_RUN_JITTER_SEC", 0))
+REFRESH_ATTEMPTS = max(1, _env_int("TRAE_REFRESH_ATTEMPTS", 3))
+CONFIRM_ATTEMPTS = max(1, _env_int("TRAE_CONFIRM_ATTEMPTS", 3))
+CONFIRM_DELAY_SECONDS = max(0, _env_int("TRAE_CONFIRM_DELAY_SEC", 3))
 
 def retry_wait(attempt, retry_after=0):
     """Exponential backoff with full-jitter up to JITTER_RATIO, capped by MAX_WAIT_SECONDS.
@@ -144,10 +155,21 @@ def _retry_after_seconds(headers):
     raw = headers.get("Retry-After") if headers else None
     if raw is None:
         return 0
+    text = str(raw).strip()
     try:
-        value = int(str(raw).strip())
-        return value if 0 <= value <= MAX_WAIT_SECONDS else 0
+        value = int(text)
+        return min(MAX_WAIT_SECONDS, max(0, value))
     except (ValueError, TypeError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        from datetime import datetime, timezone
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = int((dt - datetime.now(timezone.utc)).total_seconds())
+        return min(MAX_WAIT_SECONDS, max(0, delta))
+    except Exception:
         return 0
 
 def post(url, body, headers=None):
@@ -344,7 +366,30 @@ def checkin(account, accounts, deadline=None, stats=None):
         raise CheckinError("服务端未开放签到")
     if status.get("did_checked_in") is True:
         raise CheckinError("设备今日已有签到记录")
-    _request_with_retry(account, "claim", stats, deadline)
+    def _already_checked_safe():
+        try:
+            return checked(_request_with_retry(account, "status", stats, deadline)) is True
+        except CheckinError:
+            return False
+
+    for attempt in range(MAX_CLAIM_ATTEMPTS):
+        try:
+            request_checkin(account, "claim")
+            break
+        except (SoftLimit, TransientError) as transient:
+            stats["retries"] += 1
+            # Claim #1 may have committed server-side even when its response timed out.
+            if _already_checked_safe():
+                return "签到成功"
+            if attempt == MAX_CLAIM_ATTEMPTS - 1:
+                raise CheckinError("%s（已重试 %d 次，稍后再试）" % (transient, MAX_CLAIM_ATTEMPTS)) from None
+            _sleep_within(retry_wait(attempt, transient.retry_after), stats, deadline,
+                          "领取失败（%s），重试 %d/%d" % (transient, attempt + 1, MAX_CLAIM_ATTEMPTS))
+        except CheckinError:
+            # A business rejection right after a possibly committed claim may just be "already claimed".
+            if _already_checked_safe():
+                return "签到成功"
+            raise
     # The claimed state may lag slightly behind the claim response: poll briefly before declaring failure.
     for attempt in range(CONFIRM_ATTEMPTS):
         if checked(_request_with_retry(account, "status", stats, deadline)) is True:
@@ -397,6 +442,7 @@ def main():
         save(accounts)
     # One wall-clock wait budget shared by every account and every sleep below.
     deadline = (time.monotonic() + TOTAL_WAIT_BUDGET_SECONDS) if TOTAL_WAIT_BUDGET_SECONDS else None
+    startup_waited = 0
     if RUN_JITTER_MAX_SECONDS:
         jitter = random.randint(0, RUN_JITTER_MAX_SECONDS)
         left = _budget_left(deadline)
@@ -405,8 +451,11 @@ def main():
         if jitter > 0:
             print("启动错峰：%d 秒后开始（在调度窗口内随机抖动）" % jitter, flush=True)
             time.sleep(jitter)
+            startup_waited += jitter
     rows = []
     for index, account in enumerate(accounts, 1):
+        stats = {"retries": 0, "waited": startup_waited}
+        startup_waited = 0
         if index > 1 and ACCOUNT_STAGGER_MAX_SECONDS:
             stagger = random.randint(ACCOUNT_STAGGER_MIN_SECONDS, ACCOUNT_STAGGER_MAX_SECONDS)
             left = _budget_left(deadline)
@@ -415,6 +464,7 @@ def main():
             if stagger > 0:
                 print("账号间错峰：%d 秒后处理账号 %d" % (stagger, index), flush=True)
                 time.sleep(stagger)
+                stats["waited"] += stagger
         account_deadline = deadline
         if deadline is not None:
             # Fair slice of the shared budget per remaining account, so one starved
@@ -425,7 +475,6 @@ def main():
             share = left_now / remaining_accounts
             account_deadline = time.monotonic() + share
             print("账号 %d 等待预算：%d 秒（全局剩余 %d 秒由 %d 个账号分配）" % (index, int(share), int(left_now), remaining_accounts), flush=True)
-        stats = {"retries": 0, "waited": 0}
         try:
             message = checkin(account, accounts, account_deadline, stats)
         except CheckinError as error:

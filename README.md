@@ -1964,7 +1964,7 @@ if __name__ == "__main__":
 
 </details>
 
-> **TRAE CN 限流重试说明**：签到遇到 `9074` / `9095` 活动限流或网络瞬态异常时会自动退避重试，并在领取后轮询确认签到状态；多账号共享一个总等待预算并公平分配剩余额度，避免单账号耗尽整轮超时。默认参数适配工作流 `timeout-minutes: 30`（`TRAE_RETRY_BUDGET_SEC` 默认预算内运行）；如需调整可在工作流环境变量中覆盖 `TRAE_MAX_ATTEMPTS`、`TRAE_RETRY_BASE_SEC`、`TRAE_RETRY_MAX_WAIT_SEC`、`TRAE_RETRY_JITTER`、`TRAE_RETRY_BUDGET_SEC`、`TRAE_RUN_JITTER_SEC`（默认启动抖动为 0）。
+> **TRAE CN 限流重试说明**：签到遇到 `9074` / `9095` 活动限流或网络瞬态异常时会自动退避重试，并在领取后轮询确认签到状态；多账号共享一个总等待预算并公平分配剩余额度，避免单账号耗尽整轮超时。默认参数适配工作流 `timeout-minutes: 30`（`TRAE_RETRY_BUDGET_SEC` 默认预算内运行）；如需调整可在工作流环境变量中覆盖 `TRAE_MAX_ATTEMPTS`、`TRAE_RETRY_BASE_SEC`、`TRAE_RETRY_MAX_WAIT_SEC`、`TRAE_RETRY_JITTER`、`TRAE_RETRY_BUDGET_SEC`；启动抖动 `TRAE_RUN_JITTER_SEC` 与账号间错峰 `TRAE_ACCOUNT_STAGGER_MIN_SEC` / `TRAE_ACCOUNT_STAGGER_MAX_SEC` 默认为 `0`（保持原有启动时机，开启后计入总预算）。
 
 #### 华为云码道 快速部署
 

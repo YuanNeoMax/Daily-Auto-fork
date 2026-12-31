@@ -134,5 +134,77 @@ class TraeRetryTests(unittest.TestCase):
             self.assertIn("预算不足", str(ctx.exception))
             sleep_mock.assert_not_called()
 
+
+    def test_claim_lost_response_then_already_rejected_confirms_status(self):
+        state = {"checked": False, "claims": 0}
+        def fake_req(account, action):
+            if action == "status":
+                return {"checked_in": state["checked"]}
+            state["claims"] += 1
+            if state["claims"] == 1:
+                # Server committed claim #1 but client got a transport error.
+                state["checked"] = True
+                raise trae.TransientError("响应解析失败")
+            # Subsequent claim would be a non-zero business rejection; must not happen.
+            raise trae.CheckinError("服务端拒绝签到，检查授权及账号状态")
+        stats = {"retries": 0, "waited": 0}
+        with mock.patch.object(trae, "request_checkin", side_effect=fake_req), \
+             mock.patch.object(trae, "expiry", return_value=time.time() + 86400):
+            msg = trae.checkin({"accessToken": "t", "refreshToken": "r"}, [], deadline=time.monotonic() + 600, stats=stats)
+        self.assertEqual(msg, "签到成功")
+        self.assertEqual(state["claims"], 1)
+
+    def test_claim_transient_without_commit_retries_and_succeeds(self):
+        state = {"checked": False, "claims": 0}
+        def fake_req(account, action):
+            if action == "status":
+                return {"checked_in": state["checked"]}
+            state["claims"] += 1
+            if state["claims"] < 3:
+                raise trae.SoftLimit("活动限流 (9074)")
+            state["checked"] = True
+            return {}
+        stats = {"retries": 0, "waited": 0}
+        with mock.patch.object(trae, "request_checkin", side_effect=fake_req), \
+             mock.patch.object(trae, "retry_wait", return_value=1), \
+             mock.patch.object(trae.time, "sleep", return_value=None), \
+             mock.patch.object(trae, "expiry", return_value=time.time() + 86400):
+            msg = trae.checkin({"accessToken": "t", "refreshToken": "r"}, [], deadline=time.monotonic() + 600, stats=stats)
+        self.assertEqual(msg, "签到成功")
+        self.assertEqual(state["claims"], 3)
+
+    def test_default_stagger_and_jitter_are_zero(self):
+        self.assertEqual(trae.ACCOUNT_STAGGER_MAX_SECONDS, 0)
+        self.assertEqual(trae.RUN_JITTER_MAX_SECONDS, 0)
+
+    def test_retry_after_large_value_capped_and_http_date_supported(self):
+        self.assertEqual(trae._retry_after_seconds({"Retry-After": "999999"}), trae.MAX_WAIT_SECONDS)
+        from email.utils import format_datetime
+        from datetime import datetime, timedelta, timezone
+        future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30))
+        val = trae._retry_after_seconds({"Retry-After": future})
+        self.assertTrue(0 < val <= 30, val)
+
+
+    def test_main_with_startup_jitter_and_stagger_enabled_counts_budget(self):
+        import os
+        env = {"TRAE_PRIVATE_REPO": "true", "GITHUB_ACTIONS": "true"}
+        accounts = [{"uid": str(i), "accessToken": "t", "refreshToken": "r", "deviceId": "d", "req_source": "1"} for i in (1, 2)]
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(trae, "load_accounts", return_value=accounts), \
+             mock.patch.object(trae, "STATE") as state_mock, \
+             mock.patch.object(trae, "RUN_JITTER_MAX_SECONDS", 30), \
+             mock.patch.object(trae, "ACCOUNT_STAGGER_MAX_SECONDS", 30), \
+             mock.patch.object(trae.random, "randint", return_value=10), \
+             mock.patch.object(trae.time, "sleep", return_value=None), \
+             mock.patch.object(trae, "checkin", return_value="签到成功") as ci_mock:
+            state_mock.exists.return_value = True
+            rc = trae.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(ci_mock.call_count, 2)
+            # First account gets startup jitter (10s) in waited stats; second gets stagger (10s).
+            self.assertEqual(ci_mock.call_args_list[0][0][3]["waited"], 10)
+            self.assertEqual(ci_mock.call_args_list[1][0][3]["waited"], 10)
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,10 @@
 """Credit-only automation. Remote task text is data, never executable code."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import os
 import uuid
 
-BASE = "https://www.workbuddy.cn"
+BASE = os.environ.get("WORKBUDDY_BASE_URL", "https://www.workbuddy.cn").rstrip("/")
 BEIJING = timezone(timedelta(hours=8))
 
 
@@ -30,7 +31,22 @@ def api(session, path, payload=None):
         response = session.get(BASE + path, timeout=25)
     else:
         response = session.post(BASE + path, json=payload, timeout=25)
-    result = response.json()
+    try:
+        result = response.json()
+    except ValueError:
+        # The gateway (APISIX) answers an expired/revoked session with an HTML
+        # 401 page instead of JSON. Surface a readable cause instead of a bare
+        # JSONDecodeError so the workflow log shows what actually happened.
+        content_type = response.headers.get("Content-Type", "")
+        kind = content_type.split(";")[0] or "non-JSON"
+        if response.status_code in (401, 403):
+            raise RuntimeError(
+                "HTTP %d %s response: session expired or revoked; refresh the token or sign in again"
+                % (response.status_code, kind)
+            ) from None
+        raise RuntimeError(
+            "HTTP %d non-JSON response (%s)" % (response.status_code, kind)
+        ) from None
     if not isinstance(result, dict):
         raise ValueError("invalid response")
     # The service also uses HTTP 400/403/409 for expected business outcomes,
@@ -60,7 +76,8 @@ def balance(session):
         for package in packages:
             if not isinstance(package, dict):
                 raise ValueError("invalid package")
-            if package.get("CapacityUnit", "credits") != "credits":
+            # 国内版返回 credits，国际版同时出现 credit 与 credits，两者都是积分
+            if package.get("CapacityUnit", "credits") not in ("credit", "credits"):
                 continue
             row = {}
             for field, key in (("CycleRemainCapacity", "remaining"), ("CycleTotalCapacity", "total"), ("CycleUsedCapacity", "used")):
@@ -81,6 +98,12 @@ def task_list(session):
         raise ValueError("invalid task list")
     seen = set()
     for task in tasks:
+        if isinstance(task, dict):
+            # 国际版任务使用 code/status 字段，统一成国内版的 task_code/accept_status
+            if "task_code" not in task and isinstance(task.get("code"), str):
+                task["task_code"] = task["code"]
+            if "accept_status" not in task and isinstance(task.get("status"), str):
+                task["accept_status"] = task["status"]
         code = task.get("task_code") if isinstance(task, dict) else None
         if not isinstance(code, str) or not code or len(code) > 100 or not code[0].isalnum() or any(not (c.isascii() and (c.isalnum() or c in "_.-")) for c in code) or code in seen:
             raise ValueError("invalid or duplicate task code")
@@ -239,10 +262,10 @@ def run_cycle(session, index, log, query_only=False):
             try:
                 value = operation(session)
             except Exception as exc:
-                value = {"status": "failed", "credits": "未知", "error": type(exc).__name__}
+                value = {"status": "failed", "credits": "未知", "error": type(exc).__name__, "detail": str(exc)[:200]}
             report["operations"].append({"name": name, **value})
             log("%s：%s，本次积分 %s%s" % (name, value["status"], value.get("credits", "未知"),
-                "，错误类型 " + value["error"] if "error" in value else ""))
+                "，错误原因 " + value["detail"] if value.get("detail") else ""))
     report["after"] = balance(session)
     before, after = number(report["before"]["remaining"]), number(report["after"]["remaining"])
     report["delta"] = display(after - before) if before is not None and after is not None else "未知"
